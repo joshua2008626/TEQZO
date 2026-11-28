@@ -1,5 +1,5 @@
-// Vercel serverless function: the AI assistant. The Anthropic key lives ONLY in the Vercel environment
-// variable ANTHROPIC_API_KEY; the browser never sees it. Claude can only look phones up through the tools
+// Vercel serverless function: the AI assistant. The key lives ONLY in a Vercel environment variable
+// (GEMINI_API_KEY for the free Google option, or ANTHROPIC_API_KEY); the browser never sees it. Claude can only look phones up through the tools
 // below (they run on this site's own data), so it cannot invent specs.
 import { loadDevices, filterDevices, sortDevices, compareTable, fullName, SORTS } from "../js/logic.js";
 
@@ -102,6 +102,50 @@ export async function converse(data, history, key, call = callClaude) {
   return { text: "That needed too many lookups. Try a narrower question.", phones: seen.slice(0, 6) };
 }
 
+// ---- Free option: Google Gemini (free key from Google AI Studio). Same tools, same safety rules.
+const GEMINI_MODEL = process.env.GEMINI_MODEL || "gemini-2.5-flash";
+
+async function callGemini(contents, key) {
+  const r = await fetch(`https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(GEMINI_MODEL)}:generateContent`, {
+    method: "POST",
+    headers: { "content-type": "application/json", "x-goog-api-key": key },
+    body: JSON.stringify({
+      systemInstruction: { parts: [{ text: SYSTEM }] },
+      contents,
+      tools: [{ functionDeclarations: TOOLS.map((t) => ({ name: t.name, description: t.description, parameters: t.input_schema })) }],
+      generationConfig: { maxOutputTokens: 800 },
+    }),
+  });
+  if (!r.ok) throw new Error("upstream " + r.status);
+  return r.json();
+}
+
+export async function converseGemini(data, history, key, call = callGemini) {
+  const contents = history.map((m) => ({ role: m.role === "assistant" ? "model" : "user", parts: [{ text: m.content }] }));
+  const seen = [];
+  for (let step = 0; step < MAX_STEPS; step++) {
+    const resp = await call(contents, key);
+    const content = resp.candidates && resp.candidates[0] && resp.candidates[0].content;
+    const parts = (content && content.parts) || [];
+    const calls = parts.filter((p) => p.functionCall);
+    if (!calls.length) {
+      const text = parts.filter((p) => typeof p.text === "string" && !p.thought).map((p) => p.text).join("").trim();
+      return { text: text || "Sorry, I could not produce an answer.", phones: seen.slice(0, 6) };
+    }
+    contents.push({ role: "model", parts }); // echoed unchanged (keeps thought signatures)
+    contents.push({ role: "user", parts: calls.map((p) => {
+      const fc = p.functionCall;
+      const out = runTool(data, fc.name, fc.args);
+      for (const ph of out.phones || []) if (!seen.includes(ph.id)) seen.push(ph.id);
+      if (out.id && !seen.includes(out.id)) seen.push(out.id);
+      const fr = { name: fc.name, response: { result: out } };
+      if (fc.id) fr.id = fc.id;
+      return { functionResponse: fr };
+    }) });
+  }
+  return { text: "That needed too many lookups. Try a narrower question.", phones: seen.slice(0, 6) };
+}
+
 const hits = new Map();
 function allowed(ip) {
   const now = Date.now();
@@ -115,7 +159,8 @@ function allowed(ip) {
 export default async function handler(req, res) {
   const send = (code, obj) => { res.statusCode = code; res.setHeader("Content-Type", "application/json; charset=utf-8"); res.end(JSON.stringify(obj)); };
   if (req.method !== "POST") return send(405, { error: "method_not_allowed" });
-  const key = process.env.ANTHROPIC_API_KEY;
+  const geminiKey = process.env.GEMINI_API_KEY;
+  const key = geminiKey || process.env.ANTHROPIC_API_KEY;
   if (!key) return send(503, { error: "llm_not_configured" });
   const ip = String(req.headers["x-forwarded-for"] || "").split(",")[0].trim() || "unknown";
   if (!allowed(ip)) return send(429, { error: "rate_limited" });
@@ -128,7 +173,8 @@ export default async function handler(req, res) {
   if (!ok) return send(400, { error: "bad_request" });
   try {
     const data = await dataset(req);
-    const out = await converse(data, msgs.map((m) => ({ role: m.role, content: m.content.slice(0, MAX_CHARS) })), key);
+    const clean = msgs.map((m) => ({ role: m.role, content: m.content.slice(0, MAX_CHARS) }));
+    const out = geminiKey ? await converseGemini(data, clean, key) : await converse(data, clean, key);
     return send(200, out);
   } catch {
     return send(502, { error: "llm_unavailable" });
