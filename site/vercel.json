@@ -1,0 +1,5 @@
+{
+  "functions": {
+    "api/assistant.js": { "includeFiles": "data/devices.json", "maxDuration": 30 }
+  }
+}

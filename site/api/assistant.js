@@ -1,6 +1,7 @@
 // Vercel serverless function: the AI assistant. The key lives ONLY in a Vercel environment variable
 // (GEMINI_API_KEY for the free Google option, or ANTHROPIC_API_KEY); the browser never sees it. Claude can only look phones up through the tools
 // below (they run on this site's own data), so it cannot invent specs.
+import { readFile } from "node:fs/promises";
 import { loadDevices, filterDevices, sortDevices, compareTable, fullName, SORTS } from "../js/logic.js";
 
 const MODEL = process.env.ANTHROPIC_MODEL || "claude-haiku-5-5";
@@ -40,10 +41,19 @@ const brief = (d) => ({ id: d.id, name: fullName(d), year: d.year, priceInr: d.p
 let cache = null; // { devices, byId } kept between calls on a warm instance
 async function dataset(req) {
   if (cache) return cache;
-  const proto = req.headers["x-forwarded-proto"] || "https";
-  const r = await fetch(`${proto}://${req.headers.host}/data/devices.json`);
-  if (!r.ok) throw new Error("dataset " + r.status + " (" + `${proto}://${req.headers.host}/data/devices.json` + ")");
-  const devices = loadDevices(await r.json());
+  let payload = null;
+  try { // preferred: the file is bundled with the function (see vercel.json), so no network and no site protection involved
+    payload = JSON.parse(await readFile(new URL("../data/devices.json", import.meta.url), "utf8"));
+  } catch { /* fall back to fetching it from the site */ }
+  if (!payload) {
+    const proto = req.headers["x-forwarded-proto"] || "https";
+    const url = `${proto}://${req.headers.host}/data/devices.json`;
+    const r = await fetch(url);
+    const type = r.headers.get("content-type") || "";
+    if (!r.ok || !type.includes("json")) throw new Error(`dataset ${r.status} ${type} (${url})`);
+    payload = await r.json();
+  }
+  const devices = loadDevices(payload);
   cache = { devices, byId: new Map(devices.map((d) => [d.id, d])) };
   return cache;
 }
