@@ -42,7 +42,7 @@ async function dataset(req) {
   if (cache) return cache;
   const proto = req.headers["x-forwarded-proto"] || "https";
   const r = await fetch(`${proto}://${req.headers.host}/data/devices.json`);
-  if (!r.ok) throw new Error("dataset " + r.status);
+  if (!r.ok) throw new Error("dataset " + r.status + " (" + `${proto}://${req.headers.host}/data/devices.json` + ")");
   const devices = loadDevices(await r.json());
   cache = { devices, byId: new Map(devices.map((d) => [d.id, d])) };
   return cache;
@@ -116,7 +116,7 @@ async function callGemini(contents, key) {
       generationConfig: { maxOutputTokens: 800 },
     }),
   });
-  if (!r.ok) throw new Error("upstream " + r.status);
+  if (!r.ok) throw new Error("gemini " + r.status + " " + (await r.text()).slice(0, 300));
   return r.json();
 }
 
@@ -176,7 +176,8 @@ export default async function handler(req, res) {
     const clean = msgs.map((m) => ({ role: m.role, content: m.content.slice(0, MAX_CHARS) }));
     const out = geminiKey ? await converseGemini(data, clean, key) : await converse(data, clean, key);
     return send(200, out);
-  } catch {
+  } catch (e) {
+    console.error("assistant failed:", e && e.message); // visible in Vercel Logs; never contains the key
     return send(502, { error: "llm_unavailable" });
   }
 }
