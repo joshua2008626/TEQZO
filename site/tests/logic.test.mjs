@@ -150,6 +150,54 @@ test("smart search falls back to a plain name search", () => {
   assert.deepEqual(L.parseSmartQuery("", []).chips, []);
 });
 
+test("smart search handles display type, refresh rate, weight, storage, and brand+model", () => {
+  const brands = ["Samsung", "Apple", "Xiaomi"];
+  const d1 = L.parseSmartQuery("Phones with AMOLED display and 120Hz refresh rate", brands);
+  assert.equal(d1.structured, true);
+  assert.equal(d1.filters.displayType, "amoled");
+  assert.equal(d1.filters.refreshMin, 120);
+  assert.equal(d1.filters.q, undefined);
+
+  const d2 = L.parseSmartQuery("5G phones with 256GB storage", brands);
+  assert.equal(d2.filters.has5g, true);
+  assert.equal(d2.filters.storageMin, 256);
+
+  const d3 = L.parseSmartQuery("Lightweight phones under 30000", brands);
+  assert.equal(d3.filters.priceMax, 30000);
+  assert.equal(d3.sort, "weight_asc");
+
+  const d4 = L.parseSmartQuery("Samsung under 25000 with 8GB RAM", brands);
+  assert.deepEqual(d4.filters.brands, ["Samsung"]);
+  assert.equal(d4.filters.priceMax, 25000);
+  assert.equal(d4.filters.ramMin, 8);
+
+  const d5 = L.parseSmartQuery("iPhone with 8GB RAM", brands);
+  assert.equal(d5.filters.os, "ios");
+  assert.equal(d5.filters.ramMin, 8);
+  assert.equal(d5.filters.q, undefined);
+
+  const d6 = L.parseSmartQuery("Samsung Galaxy S25", brands);
+  assert.deepEqual(d6.filters.brands, ["Samsung"]);
+  assert.equal(d6.filters.q, "galaxy s25");
+});
+
+test("filterDevices supports displayType without guessing missing values", () => {
+  const amoled = dev({ id: "am", brand: "Samsung", name: "AMOLED Phone", displayType: "Dynamic LTPO AMOLED 2X", refresh: 120 });
+  const hits = L.filterDevices([...ALL, amoled], { displayType: "amoled", refreshMin: 120 });
+  assert.deepEqual(hits.map((d) => d.id), ["am"]);
+});
+
+test("autocompleteSuggestions is case-insensitive, partial, and deduplicated", () => {
+  const dup = dev({ id: "flag-dup", brand: "Samsung", name: "Galaxy S25 Ultra", year: 2024 });
+  const res = L.autocompleteSuggestions([...ALL, dup], "samsung", 10);
+  assert.equal(res.total, 3);
+  assert.equal(res.items.length, 3);
+  assert.ok(res.items.every((d) => d.brand === "Samsung"));
+  assert.equal(L.autocompleteSuggestions(ALL, "S25+", 5).items[0].id, "plus");
+  assert.equal(L.autocompleteSuggestions(ALL, "nonexistent", 5).total, 0);
+  assert.equal(L.autocompleteSuggestions(ALL, "", 5).total, 0);
+});
+
 test("exported demo data loads and works", () => {
   const payload = JSON.parse(readFileSync(new URL("../data/devices.json", import.meta.url), "utf8"));
   const devices = L.loadDevices(payload);

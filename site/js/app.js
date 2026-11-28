@@ -2,15 +2,18 @@
 import {
   SOURCE_LABELS, loadDevices, fullName, fmtNum, priceText, inr, filterDevices, sortDevices, SORTS, LEADERBOARDS,
   leaderboard, similarTo, compareTable, verdict, insights, toCsv, parseSmartQuery, specFile, compact, matchesQuery,
+  autocompleteSuggestions,
 } from "./logic.js";
 import { phoneArt } from "./art.js";
 import { answer, SUGGESTIONS } from "./assistant.js";
+import { renderAboutPage } from "./about.js";
 
 const PAGE = 40;
 const MAX_COMPARE = 4;
 const view = document.getElementById("view");
 /** Replaces the page content; null/false entries are skipped (replaceChildren would print them as text). */
-const show = (...nodes) => view.replaceChildren(...nodes.flat().filter((n) => n != null && n !== false));
+const setKids = (el, ...kids) => el.replaceChildren(...kids.flat().filter((n) => n != null && n !== false));
+const show = (...nodes) => setKids(view, ...nodes);
 
 let DATA = null;      // { meta, devices, byId, brands }
 let CURATED = {};     // id -> [source url, [filled fields], added 0/1]
@@ -101,20 +104,21 @@ function sourceTag(d) {
     filled ? "Gaps filled" : TAG_TEXT[d.source]);
 }
 
-function toggleButtons(d, onChange) {
-  const cmp = h("button", { class: "icon-btn", type: "button", "aria-pressed": String(compareIds.includes(d.id)), title: "Compare", "aria-label": `Compare ${fullName(d)}`, text: "⇄" });
+function toggleButtons(d, onChange, withDetails = false) {
+  const details = withDetails ? h("a", { class: "btn btn-sm", href: link(d), title: `View details for ${fullName(d)}` }, "Details") : null;
+  const cmp = h("button", { class: "icon-btn", type: "button", "aria-pressed": String(compareIds.includes(d.id)), title: "Add to comparison", "aria-label": `Compare ${fullName(d)}`, text: "⇄" });
   cmp.addEventListener("click", () => {
     if (toggleCompare(d.id)) cmp.setAttribute("aria-pressed", String(compareIds.includes(d.id)));
     onChange && onChange();
   });
-  const sav = h("button", { class: "icon-btn", type: "button", "aria-pressed": String(savedIds.includes(d.id)), title: "Save to shortlist", "aria-label": `Save ${fullName(d)}`, text: "♥" });
+  const sav = h("button", { class: "icon-btn", type: "button", "aria-pressed": String(savedIds.includes(d.id)), title: "Add to shortlist", "aria-label": `Save ${fullName(d)}`, text: "♥" });
   sav.addEventListener("click", () => {
     toggleSaved(d.id);
     sav.setAttribute("aria-pressed", String(savedIds.includes(d.id)));
     toast(savedIds.includes(d.id) ? "Saved to shortlist" : "Removed from shortlist");
     onChange && onChange();
   });
-  return h("div", { class: "actions" }, cmp, sav);
+  return h("div", { class: "actions" }, details, cmp, sav);
 }
 
 function metric(label, value, ratio, cls) {
@@ -122,15 +126,28 @@ function metric(label, value, ratio, cls) {
     value == null ? h("span", { class: "muted" }, "Not listed") : [value, ratio != null ? meter(ratio) : null]);
 }
 
+function networkLabel(d) {
+  if (d.has5g === 1) return "5G";
+  if (d.has5g === 0) return "No 5G listed";
+  return null;
+}
+
 function phoneRow(d, onChange) {
   const sub = [d.year ? (d.yearIsListing ? `Listed ${d.year}` : String(d.year)) : null, d.chipset, d.display ? `${fmtNum(d.display)} in` : null].filter(Boolean).join("  ·  ");
+  const net = networkLabel(d);
   return h("li", { class: "row" },
     h("div", { class: "who" }, h("a", { class: "thumb", href: link(d), tabindex: "-1", "aria-hidden": "true" }, phoneArt(d, "back")),
-      h("div", null, h("a", { class: "name", href: link(d) }, fullName(d), sourceTag(d)), h("span", { class: "sub" }, sub || "Few details listed"))),
-    metric("Memory", d.ram != null || d.storage != null ? [d.ram != null ? `${fmtNum(d.ram)} GB` : "–", " / ", d.storage != null ? `${fmtNum(d.storage)} GB` : "–"].join("") : null, null, "m-mem"),
+      h("div", null,
+        h("div", { class: "who-meta" }, h("span", { class: "brand-pill" }, d.brand || "Unknown"), sourceTag(d)),
+        h("a", { class: "name", href: link(d) }, fullName(d)),
+        h("span", { class: "sub" }, sub || "Few details listed"))),
+    metric("RAM", d.ram != null ? `${fmtNum(d.ram)} GB` : null, d.ram != null ? d.ram / 16 : null, "m-ram"),
+    metric("Storage", d.storage != null ? `${fmtNum(d.storage)} GB` : null, d.storage != null ? d.storage / 512 : null, "m-sto"),
     metric("Battery", d.battery != null ? `${fmtNum(d.battery)} mAh` : null, d.battery != null ? d.battery / 7000 : null, "m-battery"),
-    h("div", { class: "price" }, priceText(d) || h("span", { class: "muted", style: "font-weight:400" }, "Price not listed")),
-    toggleButtons(d, onChange));
+    h("div", { class: "m-5g" }, h("span", { class: "cell-label" }, "Network"),
+      net ? h("span", { class: "net-badge" + (d.has5g === 1 ? " is-5g" : "") }, net) : h("span", { class: "muted" }, "Not listed")),
+    h("div", { class: "price" }, h("span", { class: "cell-label" }, "Price"), priceText(d) || h("span", { class: "muted", style: "font-weight:400" }, "Not listed")),
+    toggleButtons(d, onChange, true));
 }
 
 function setTitle(t) { document.title = t ? `${t} – TEQZO` : "TEQZO – find and compare phones"; }
@@ -184,36 +201,193 @@ function renderBrowse() {
     Object.entries(SORTS).map(([k, v]) => h("option", { value: k, selected: k === s.sort }, v)));
   sortSel.addEventListener("change", () => { s.sort = sortSel.value; s.manualSort = true; s.shown = PAGE; refresh(); });
 
-  const search = h("input", { class: "field search", type: "search", id: "q", autocomplete: "off", spellcheck: "false",
-    placeholder: "Try: samsung 5g under 30k with 8gb ram, or just a phone name", "aria-label": "Search phones" });
+  const search = h("input", {
+    class: "field search", type: "text", id: "q", autocomplete: "off", spellcheck: "false",
+    role: "combobox", "aria-autocomplete": "list", "aria-expanded": "false", "aria-controls": "ac-list",
+    placeholder: "Try: Samsung, Samsung 5G under 30000, or iPhone with 8GB RAM", "aria-label": "Search phones"
+  });
   search.value = s.text;
+  const clearBtn = h("button", { class: "search-clear", type: "button", "aria-label": "Clear search", title: "Clear search", hidden: !s.text, text: "✕" });
+  const acList = h("div", { class: "ac-dropdown", id: "ac-list", role: "listbox", "aria-label": "Phone suggestions", hidden: true });
+  const searchWrap = h("div", { class: "search-box" }, search, clearBtn, acList);
 
   let current = [];
+  let acItems = [];
+  let acIndex = -1;
+
   function effective() {
     const smart = parseSmartQuery(s.text, DATA.brands);
     const f = { ...s.rail };
     const sf = { ...smart.filters };
-    if (sf.brands && f.brands && f.brands.length) sf.brands = sf.brands.filter((b) => f.brands.includes(b));
+    if (sf.brands && f.brands && f.brands.length) {
+      const railLow = new Set(f.brands.map((b) => b.toLowerCase()));
+      sf.brands = sf.brands.filter((b) => railLow.has(b.toLowerCase()));
+    }
     Object.assign(f, sf);
     if (!sf.brands && s.rail.brands.length) f.brands = s.rail.brands;
     return { f, smart };
   }
+
+  function closeAc() {
+    acList.hidden = true;
+    search.setAttribute("aria-expanded", "false");
+    search.removeAttribute("aria-activedescendant");
+    acIndex = -1;
+  }
+
+  function highlightAc(idx) {
+    acIndex = idx;
+    const opts = acList.querySelectorAll("[role='option']");
+    opts.forEach((el, i) => {
+      const active = i === acIndex;
+      el.classList.toggle("is-active", active);
+      el.setAttribute("aria-selected", String(active));
+      if (active) {
+        search.setAttribute("aria-activedescendant", el.id);
+        el.scrollIntoView({ block: "nearest" });
+      }
+    });
+    if (acIndex < 0) search.removeAttribute("aria-activedescendant");
+  }
+
+  function renderAc(openIfNonEmpty = true) {
+    const q = s.text.trim();
+    clearBtn.hidden = !q;
+    if (!q || !openIfNonEmpty) { closeAc(); return; }
+
+    const smart = parseSmartQuery(q, DATA.brands);
+    const filterKeys = Object.keys(smart.filters).filter((k) => k !== "q");
+    const isComplexSmart = smart.structured && (filterKeys.length > 1 || (filterKeys.length === 1 && !smart.filters.brands) || smart.sort);
+
+    let items = [];
+    let total = 0;
+    let heading = "";
+
+    if (isComplexSmart) {
+      const filtered = sortDevices(filterDevices(DATA.devices, smart.filters), smart.sort || "relevance", smart.filters.q || "");
+      total = filtered.length;
+      items = filtered.slice(0, 8);
+      heading = `Requirement matches (${total.toLocaleString("en-US")})`;
+    } else {
+      const ac = autocompleteSuggestions(DATA.devices, q, 8);
+      items = ac.items;
+      total = ac.total;
+      heading = `Matching models (${total.toLocaleString("en-US")})`;
+    }
+
+    acItems = [];
+    acIndex = -1;
+    const nodes = [];
+
+    if (!items.length) {
+      nodes.push(h("div", { class: "ac-empty" },
+        h("strong", null, `No phones match “${q}”.`),
+        h("span", { class: "muted small" }, "Try a brand like Samsung, Apple, or OnePlus, or a query like “5G under 30000”.")));
+    } else {
+      nodes.push(h("div", { class: "ac-head" }, heading));
+      items.forEach((d, idx) => {
+        const optId = `ac-opt-${idx}`;
+        const specBits = [
+          d.ram != null ? `${fmtNum(d.ram)} GB RAM` : null,
+          d.storage != null ? `${fmtNum(d.storage)} GB` : null,
+          d.battery != null ? `${fmtNum(d.battery)} mAh` : null,
+          d.has5g === 1 ? "5G" : null,
+        ].filter(Boolean).join(" · ") || "Specs not listed";
+        const btn = h("button", {
+          type: "button", id: optId, class: "ac-item", role: "option", "aria-selected": "false",
+          onclick: () => { closeAc(); location.hash = link(d); }
+        },
+          h("span", { class: "ac-art", "aria-hidden": "true" }, phoneArt(d, "back")),
+          h("span", { class: "ac-main" },
+            h("span", { class: "ac-title" },
+              h("span", { class: "ac-brand" }, d.brand || "Unknown"), " ",
+              h("span", { class: "ac-model" }, d.name || "")),
+            h("span", { class: "ac-sub" }, specBits)),
+          h("span", { class: "ac-price" }, priceText(d) || "Not listed"));
+        acItems.push({ el: btn, run: () => { closeAc(); location.hash = link(d); } });
+        nodes.push(btn);
+      });
+      if (total > items.length) {
+        const footBtn = h("button", {
+          type: "button", id: `ac-opt-${items.length}`, class: "ac-item ac-footer", role: "option", "aria-selected": "false",
+          onclick: () => { closeAc(); resultsSection.scrollIntoView({ behavior: "smooth", block: "start" }); }
+        }, `View all ${total.toLocaleString("en-US")} matching phones in results ↓`);
+        acItems.push({ el: footBtn, run: () => { closeAc(); resultsSection.scrollIntoView({ behavior: "smooth", block: "start" }); } });
+        nodes.push(footBtn);
+      }
+    }
+
+    acList.replaceChildren(...nodes);
+    acList.hidden = false;
+    search.setAttribute("aria-expanded", "true");
+  }
+
   function refresh() {
+    clearBtn.hidden = !s.text.trim();
     const { f, smart } = effective();
     const sort = s.manualSort ? s.sort : (smart.sort || s.sort);
     if (!s.manualSort) sortSel.value = sort;
     current = sortDevices(filterDevices(DATA.devices, f), sort, f.q || "");
     count.textContent = `${current.length.toLocaleString("en-US")} ${current.length === 1 ? "phone" : "phones"}`;
-    chips.replaceChildren(...(s.text.trim() ? smart.chips.map((c) => h("span", { class: "chip" }, c)) : []));
+    setKids(chips, s.text.trim() ? smart.chips.map((c) => h("span", { class: "chip" }, c)) : null);
     const showing = current.slice(0, s.shown);
-    results.replaceChildren(...showing.map((d) => phoneRow(d)));
-    if (!current.length) results.replaceChildren(h("li", { class: "empty" }, "No phones match. Remove a filter or shorten the search. Phones that do not list a value never match a filter on that value."));
-    more.replaceChildren(current.length > showing.length
+    setKids(results, showing.map((d) => phoneRow(d)));
+    if (!current.length) {
+      const missingDisplayNote = f.displayType && DATA.devices.every((d) => d.displayType == null)
+        ? ` Note: Display panel type (${f.displayType.toUpperCase()}) is not listed in the bundled static JSON export, and TEQZO never guesses missing specifications.`
+        : "";
+      setKids(results, h("li", { class: "empty" },
+        "No phones match your current search or filters. Remove a filter or broaden your query. Phones that do not list a value never match a filter on that value." + missingDisplayNote));
+    }
+    setKids(more, current.length > showing.length
       ? h("button", { class: "btn", type: "button", onclick: () => { s.shown += PAGE; refresh(); } }, `Show ${Math.min(PAGE, current.length - showing.length)} more`)
       : null);
   }
   s.refresh = refresh;
-  search.addEventListener("input", () => { s.text = search.value; s.shown = PAGE; refresh(); });
+
+  search.addEventListener("input", () => { s.text = search.value; s.shown = PAGE; refresh(); renderAc(true); });
+  search.addEventListener("focus", () => { if (search.value.trim()) renderAc(true); });
+  search.addEventListener("keydown", (e) => {
+    if (e.key === "Escape") {
+      if (!acList.hidden) { e.preventDefault(); closeAc(); }
+      return;
+    }
+    if (e.key === "ArrowDown") {
+      e.preventDefault();
+      if (acList.hidden && search.value.trim()) renderAc(true);
+      if (acItems.length) highlightAc((acIndex + 1) % acItems.length);
+      return;
+    }
+    if (e.key === "ArrowUp") {
+      e.preventDefault();
+      if (acList.hidden && search.value.trim()) renderAc(true);
+      if (acItems.length) highlightAc(acIndex <= 0 ? acItems.length - 1 : acIndex - 1);
+      return;
+    }
+    if (e.key === "Enter") {
+      if (!acList.hidden && acIndex >= 0 && acItems[acIndex]) {
+        e.preventDefault();
+        acItems[acIndex].run();
+      } else {
+        closeAc();
+      }
+    }
+  });
+  clearBtn.addEventListener("click", () => {
+    search.value = "";
+    s.text = "";
+    s.manualSort = false;
+    s.sort = "relevance";
+    s.shown = PAGE;
+    closeAc();
+    refresh();
+    search.focus();
+  });
+  const onDocClick = (e) => {
+    if (!searchWrap.isConnected) { document.removeEventListener("click", onDocClick); return; }
+    if (!searchWrap.contains(e.target)) closeAc();
+  };
+  document.addEventListener("click", onDocClick);
 
   // filter rail
   const rail = h("aside", { class: "rail", id: "rail", "aria-label": "Filters" });
@@ -257,9 +431,12 @@ function renderBrowse() {
     h("div", { class: "hero-copy" },
       h("h1", null, "Every spec. Side by side."),
       h("p", { class: "lede" }, `${DATA.devices.length.toLocaleString("en-US")} phones from ${DATA.brands.length} brands. Search by name, or describe what you want and TEQZO turns it into filters.`),
-      search, chips,
-      h("div", { class: "try" }, ["samsung 5g under 30k", "iphone 8gb ram", "best battery under 20k", "lightest phone"].map((t) =>
-        h("button", { class: "pill", type: "button", onclick: () => { search.value = t; s.text = t; s.shown = PAGE; refresh(); search.focus(); } }, t)))),
+      searchWrap, chips,
+      h("div", { class: "try" }, [
+        "Samsung", "Samsung 5G under 30000", "iPhone with 8GB RAM",
+        "Best battery under 20000", "5G phones with 256GB storage", "Lightweight phones under 30000",
+      ].map((t) =>
+        h("button", { class: "pill", type: "button", onclick: () => { search.value = t; s.text = t; s.manualSort = false; s.shown = PAGE; refresh(); renderAc(true); search.focus(); } }, t)))),
     h("div", { class: "hero-art", "aria-hidden": "true" }, heroPhones.map((d, i) => h("a", { class: `hp hp${i}`, href: link(d), tabindex: "-1" }, phoneArt(d, i === 1 ? "front" : "back")))));
 
   const spot = featured(8);
@@ -271,10 +448,11 @@ function renderBrowse() {
       h("span", { class: "muted small" }, [d.year, d.chipset].filter(Boolean).join("  ·  ") || " "),
       h("span", { class: "card-price" }, priceText(d) || "Price not listed"))))) : null;
 
-  show(hero, shelf,
-    h("div", { class: "browse" }, rail, h("section", null,
-      h("div", { class: "bar-head" }, count, h("div", { class: "actions" }, toggle, sortSel, exportBtn)),
-      results, more)));
+  const resultsSection = h("section", { "aria-label": "Search results" },
+    h("div", { class: "bar-head" }, count, h("div", { class: "actions" }, toggle, sortSel, exportBtn)),
+    results, more);
+
+  show(hero, shelf, h("div", { class: "browse" }, rail, resultsSection));
   refresh();
 }
 
@@ -433,7 +611,7 @@ function renderTop() {
     tabs.replaceChildren(...LEADERBOARDS.map((x) => h("button", { class: "btn", type: "button", "aria-pressed": String(x.key === topState.key), onclick: () => { topState.key = x.key; draw(); } }, x.title)));
     const shown = items.slice(0, 15);
     const value = (d) => ({ battery: d.battery != null ? `${fmtNum(d.battery)} mAh` : "", ram: `${fmtNum(d.ram)} GB`, camera: `${fmtNum(d.mainCam)} MP`, weight: `${fmtNum(d.weight)} g`, charging: `${fmtNum(d.wired)} W`, price: priceText(d), year: String(d.year ?? "") })[board.show];
-    listBox.replaceChildren(h("h2", null, board.title + (b != null ? ` under ${inr(b)}` : "")), board.note ? h("p", { class: "muted small" }, board.note) : null,
+    setKids(listBox, h("h2", null, board.title + (b != null ? ` under ${inr(b)}` : "")), board.note ? h("p", { class: "muted small" }, board.note) : null,
       shown.length ? h("ol", { class: "rows" }, shown.map((d, i) => h("li", { class: "row", style: "grid-template-columns:minmax(0,1fr) auto auto" },
         h("div", null, h("span", { class: "rank" }, String(i + 1)), h("a", { class: "name", href: link(d), style: "display:inline" }, fullName(d)), sourceTag(d)),
         h("b", null, value(d)), toggleButtons(d))))
@@ -464,22 +642,16 @@ function renderInsights() {
 
 function renderAbout() {
   setTitle("About");
-  const by = DATA.meta.bySource;
-  show(h("h1", null, "About TEQZO"),
-    h("p", { class: "lede" }, "TEQZO searches and compares phone specifications. This page is the web edition: it runs in your browser and sends nothing anywhere. The full application is a core Java and MySQL console program."),
-    h("h2", null, "Where the data comes from"),
-    h("ul", null, Object.entries(SOURCE_LABELS).map(([k, label]) => h("li", null, `${label}: ${(by[k] || 0).toLocaleString("en-US")} phones`))),
-    h("p", { class: "muted" }, `Data exported on ${DATA.meta.generated}.`),
-    h("h2", null, "How to read it"),
-    h("ul", null,
-      h("li", null, "Not listed means the source does not state it. TEQZO never fills a gap with a guess, so a phone with a missing value never matches a filter on that value."),
-      h("li", null, "Prices are in the currency the dataset lists. Rupee and dollar prices are never converted into each other."),
-      h("li", null, "5G is only reported as Yes when a source states it. For the two smaller datasets, a phone that does not say 5G is shown as not listed."),
-      h("li", null, "Smart search is rule based, not AI. It shows chips for exactly what it understood. Anything else is searched as part of the name."),
-      h("li", null, "The comparison summary counts rows where one phone is clearly ahead. It cannot say which phone is best for you."),
-      h("li", null, "Camera comparisons are megapixels only, which does not measure image quality.")),
-    h("h2", null, "Your data"),
-    h("p", null, "Your compare list and shortlist are kept in this browser's local storage and never leave your device."));
+  show(renderAboutPage({
+    meta: DATA.meta,
+    brandCount: DATA.brands.length,
+    onTryQuery: (query) => {
+      browseState.text = query;
+      browseState.manualSort = false;
+      browseState.shown = PAGE;
+      location.hash = "#/";
+    },
+  }));
 }
 
 // ------------------------------------------------------------------------------------------ photos (Wikipedia)
@@ -508,7 +680,7 @@ function wikiPhoto(d) {
 const themeBtn = document.getElementById("theme");
 function currentTheme() {
   try { const t = localStorage.getItem("teqzo.theme"); if (t === "light" || t === "dark") return t; } catch { /* ignore */ }
-  return window.matchMedia && matchMedia("(prefers-color-scheme: dark)").matches ? "dark" : "light";
+  return "dark";
 }
 function applyTheme(t, save) {
   document.documentElement.dataset.theme = t;

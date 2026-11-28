@@ -82,12 +82,13 @@ const atLeast = (v, min) => min == null || (v != null && v >= min);
 const atMost = (v, max) => max == null || (v != null && v <= max);
 
 /** f: { q, brands[], priceMax, priceMin, ramMin, storageMin, batteryMin, wiredMin, displayMin, displayMax,
- *       refreshMin, mainCamMin, weightMax, yearFrom, has5g, nfc, wireless, os, chipset, sources[] }.
+ *       refreshMin, mainCamMin, weightMax, yearFrom, has5g, nfc, wireless, displayType, os, chipset, sources[] }.
  *  A device whose value is unknown never matches a filter on that value. */
 export function filterDevices(devices, f) {
   const brands = f.brands && f.brands.length ? new Set(f.brands.map((b) => b.toLowerCase())) : null;
   const os = f.os ? f.os.toLowerCase() : null;
   const chipset = f.chipset ? f.chipset.toLowerCase() : null;
+  const displayType = f.displayType ? f.displayType.toLowerCase() : null;
   const sources = f.sources && f.sources.length ? new Set(f.sources) : null;
   return devices.filter((d) =>
     matchesQuery(d, f.q) &&
@@ -99,8 +100,31 @@ export function filterDevices(devices, f) {
     atLeast(d.refresh, f.refreshMin) && atLeast(d.mainCam, f.mainCamMin) && atMost(d.weight, f.weightMax) &&
     atLeast(d.year, f.yearFrom) &&
     (!f.has5g || d.has5g === 1) && (!f.nfc || d.nfc === 1) && (!f.wireless || d.wireless === 1) &&
+    (!displayType || (d.displayType || "").toLowerCase().includes(displayType)) &&
     (!os || (d.os || "").toLowerCase().includes(os)) &&
     (!chipset || (d.chipset || "").toLowerCase().includes(chipset)));
+}
+
+/**
+ * Live autocomplete suggestions for partial brand/model queries.
+ * Deduplicates by device id and normalized brand+model name, sorted by relevance and recency.
+ */
+export function autocompleteSuggestions(devices, query, limit = 10) {
+  const q = String(query || "").trim();
+  if (!q) return { items: [], total: 0 };
+  const matches = sortDevices(devices.filter((d) => matchesQuery(d, q)), "relevance", q);
+  const seenIds = new Set();
+  const seenNames = new Set();
+  const unique = [];
+  for (const d of matches) {
+    if (seenIds.has(d.id)) continue;
+    const key = compact(fullName(d));
+    if (seenNames.has(key)) continue;
+    seenIds.add(d.id);
+    seenNames.add(key);
+    unique.push(d);
+  }
+  return { items: unique.slice(0, limit), total: unique.length };
 }
 
 export const SORTS = {
@@ -337,6 +361,14 @@ const money = (n, unit) => {
   return x * 1000; // k, thousand
 };
 
+const STOP_WORDS = new Set([
+  "a", "an", "and", "or", "the", "with", "without", "for", "of", "in", "on", "to", "by", "from", "me", "my",
+  "phone", "phones", "mobile", "mobiles", "smartphone", "smartphones", "device", "devices", "model", "models",
+  "best", "good", "top", "great", "find", "show", "get", "give", "want", "need", "looking", "having", "support",
+  "display", "screen", "panel", "refresh", "rate", "charging", "charge", "memory", "storage", "ram", "battery",
+  "camera", "cameras", "network", "connectivity", "price", "budget", "under", "below", "above", "over", "least",
+]);
+
 /**
  * Reads a plain-English request ("samsung 5g under 30k with 8gb ram and good battery") into filters.
  * Rule based, no AI: it only understands the patterns below and reports exactly what it understood (chips).
@@ -356,16 +388,36 @@ export function parseSmartQuery(text, brandNames = []) {
     return true;
   };
 
-  take(/(?:under|below|less than|within|upto|up to|max(?:imum)?|budget(?: of)?|<=?)\s*(?:rs\.?|inr|₹)?\s*([\d][\d,.]*)\s*(k|thousand|lakhs?|l)?\b/, (m) => {
-    const v = money(m[1], m[2]);
-    if (v) { filters.priceMax = v; chips.push(`Up to ${inr(v)}`); }
-  }) || take(/(?:rs\.?|inr|₹)\s*([\d][\d,.]*)\s*(k|thousand|lakhs?|l)?\b/, (m) => {
-    const v = money(m[1], m[2]);
-    if (v) { filters.priceMax = v; chips.push(`Up to ${inr(v)}`); }
+  // Price ranges: "between 15k and 25k" / "15000 to 25000"
+  take(/(?:between|from)\s*(?:rs\.?|inr|₹)?\s*([\d][\d,.]*)\s*(k|thousand|lakhs?|l)?\s*(?:and|to|-)\s*(?:rs\.?|inr|₹)?\s*([\d][\d,.]*)\s*(k|thousand|lakhs?|l)?\b/, (m) => {
+    const lo = money(m[1], m[2] || m[4]);
+    const hi = money(m[3], m[4]);
+    if (lo && hi) {
+      filters.priceMin = Math.min(lo, hi);
+      filters.priceMax = Math.max(lo, hi);
+      chips.push(`${inr(filters.priceMin)} – ${inr(filters.priceMax)}`);
+    }
   });
-  take(/(?:above|over|more than|from|min(?:imum)?)\s*(?:rs\.?|inr|₹)\s*([\d][\d,.]*)\s*(k|thousand|lakhs?|l)?\b/, (m) => {
-    const v = money(m[1], m[2]);
-    if (v) { filters.priceMin = v; chips.push(`From ${inr(v)}`); }
+
+  if (filters.priceMax == null) {
+    take(/(?:under|below|less than|within|upto|up to|max(?:imum)?|budget(?: of)?|<=?)\s*(?:rs\.?|inr|₹)?\s*([\d][\d,.]*)\s*(k|thousand|lakhs?|l)?\b/, (m) => {
+      const v = money(m[1], m[2]);
+      if (v) { filters.priceMax = v; chips.push(`Up to ${inr(v)}`); }
+    }) || take(/(?:rs\.?|inr|₹)\s*([\d][\d,.]*)\s*(k|thousand|lakhs?|l)?\b/, (m) => {
+      const v = money(m[1], m[2]);
+      if (v) { filters.priceMax = v; chips.push(`Up to ${inr(v)}`); }
+    });
+  }
+  if (filters.priceMin == null) {
+    take(/(?:above|over|more than|from|min(?:imum)?)\s*(?:rs\.?|inr|₹)\s*([\d][\d,.]*)\s*(k|thousand|lakhs?|l)?\b/, (m) => {
+      const v = money(m[1], m[2]);
+      if (v) { filters.priceMin = v; chips.push(`From ${inr(v)}`); }
+    });
+  }
+
+  take(/(?:under|below|less than|max(?:imum)?|up to|upto|<=?)\s*(\d+(?:\.\d+)?)\s*(?:g|grams?)\b/, (m) => {
+    const v = parseFloat(m[1]);
+    if (!Number.isNaN(v)) { filters.weightMax = v; chips.push(`Under ${v}g`); }
   });
   take(/(\d+)\s*(gb|tb)\s*(?:of\s*)?(?:storage|rom|internal)/, (m) => {
     const v = parseInt(m[1], 10) * (m[2] === "tb" ? 1024 : 1);
@@ -376,16 +428,52 @@ export function parseSmartQuery(text, brandNames = []) {
     filters.ramMin = v; chips.push(`${v} GB+ RAM`);
   });
   take(/(\d{4,5})\s*mah/, (m) => { filters.batteryMin = parseInt(m[1], 10); chips.push(`${m[1]} mAh+`); });
+  take(/(\d{2,3})\s*hz\b/, (m) => {
+    const v = parseInt(m[1], 10);
+    filters.refreshMin = v; chips.push(`${v} Hz+ refresh rate`);
+  }) || take(/\bhigh refresh(?: rate)?\b/, () => {
+    filters.refreshMin = 90; chips.push("90 Hz+ refresh rate");
+  });
+  take(/(\d{2,3})\s*mp\b/, (m) => {
+    const v = parseInt(m[1], 10);
+    filters.mainCamMin = v; chips.push(`${v} MP+ camera`);
+  });
+  take(/(\d{2,3})\s*(?:w|watts?)\b/, (m) => {
+    const v = parseInt(m[1], 10);
+    filters.wiredMin = v; chips.push(`${v} W+ charging`);
+  }) || take(/\bfast charg(?:ing|er)\b/, () => {
+    filters.wiredMin = 30; chips.push("30 W+ fast charging");
+  });
+  take(/\b(super amoled|amoled|ltpo|oled|ips|lcd)\b/, (m) => {
+    const label = m[1].toUpperCase();
+    filters.displayType = m[1].includes("amoled") ? "amoled" : m[1];
+    chips.push(`${label} display`);
+  });
   take(/\b5g\b/, () => { filters.has5g = true; chips.push("5G"); });
   take(/\bnfc\b/, () => { filters.nfc = true; chips.push("NFC"); });
   take(/wireless charging/, () => { filters.wireless = true; chips.push("Wireless charging"); });
-  take(/\biphones?\b|\bios\b/, () => { filters.os = "ios"; chips.push("iOS"); });
+
+  let matchedIphone = false;
+  take(/\biphones?\b|\bios\b/, (m) => {
+    filters.os = "ios";
+    chips.push("iOS");
+    if (/iphone/i.test(m[0])) matchedIphone = true;
+  });
   take(/\bandroid\b/, () => { filters.os = "android"; chips.push("Android"); });
 
   const brands = [];
-  for (const name of brandNames) {
-    const re = new RegExp(`(^|[^a-z0-9])${name.toLowerCase().replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}(?![a-z0-9])`);
-    if (re.test(t)) brands.push(name);
+  const seenBrandLow = new Set();
+  const sortedBrands = [...brandNames].sort((a, b) => b.length - a.length);
+  for (const name of sortedBrands) {
+    const low = name.toLowerCase();
+    if (seenBrandLow.has(low)) continue;
+    const escaped = low.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+    const re = new RegExp(`(^|[^a-z0-9])${escaped}(?![a-z0-9])`);
+    if (re.test(t)) {
+      seenBrandLow.add(low);
+      brands.push(name);
+      t = t.replace(new RegExp(`(^|[^a-z0-9])${escaped}(?![a-z0-9])`, "g"), "$1 ");
+    }
   }
   if (brands.length) { filters.brands = brands; chips.push(brands.join(" or ")); }
 
@@ -401,6 +489,7 @@ export function parseSmartQuery(text, brandNames = []) {
     if (re.test(t) && !sort) {
       sort = key; chips.push(label);
       if (extra) extra();
+      t = t.replace(re, " ");
     }
   }
 
@@ -408,6 +497,15 @@ export function parseSmartQuery(text, brandNames = []) {
     filters.q = original;
     return { filters, sort: null, chips: original ? [`Name contains "${original}"`] : [], structured: false };
   }
+
+  // Keep remaining non-filler model keywords (e.g., "Galaxy S25" after stripping "Samsung")
+  const residual = t.split(/\s+/).map((w) => w.replace(/[^a-z0-9+]/g, "")).filter((w) => w && !STOP_WORDS.has(w));
+  if (residual.length) {
+    const qText = (matchedIphone && !residual.includes("iphone") ? ["iphone", ...residual] : residual).join(" ");
+    filters.q = qText;
+    chips.push(`Model: "${qText}"`);
+  }
+
   return { filters, sort, chips, structured: true };
 }
 
