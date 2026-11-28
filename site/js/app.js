@@ -694,31 +694,63 @@ applyTheme(currentTheme(), false);
 
 // ------------------------------------------------------------------------------------------ Ask TEQZO (helper panel)
 
+/** AI mode: the Vercel function /api/assistant holds the key. Any failure (404 on GitHub Pages, 503 without a key, offline)
+ *  switches to the built-in rule-based helper, so the chat always works. */
+let llmOff = false;
+async function askLlm(history) {
+  const ctl = new AbortController();
+  const timer = setTimeout(() => ctl.abort(), 25000);
+  try {
+    const r = await fetch("/api/assistant", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ messages: history }), signal: ctl.signal });
+    if (r.status === 404 || r.status === 503 || r.status === 405) llmOff = true;
+    if (!r.ok) throw new Error("assistant " + r.status);
+    return await r.json();
+  } finally { clearTimeout(timer); }
+}
+
 const helper = (() => {
   const log = h("div", { class: "chat-log", role: "log", "aria-live": "polite" });
   const input = h("input", { class: "field", type: "text", placeholder: "Ask about phones…", "aria-label": "Ask TEQZO", autocomplete: "off", maxlength: "200" });
   const form = h("form", { class: "chat-form" }, input, h("button", { class: "btn primary", type: "submit" }, "Ask"));
   const sugg = h("div", { class: "try" }, SUGGESTIONS.map((t) => h("button", { class: "pill", type: "button", onclick: () => ask(t) }, t)));
   const close = h("button", { class: "icon-btn", type: "button", "aria-label": "Close helper", text: "✕" });
+  const modeNote = h("span", { class: "muted small" }, "Ask in plain words. Uses AI when available, otherwise a built-in rule-based helper.");
+  const history = [];
+  let busy = false;
   const panel = h("section", { class: "chat", id: "chat", role: "dialog", "aria-label": "Ask TEQZO", hidden: true },
-    h("header", null, h("div", null, h("b", null, "Ask TEQZO"), h("span", { class: "muted small" }, "Rule-based helper. It answers from this site's data and is not an AI model.")), close),
+    h("header", null, h("div", null, h("b", null, "Ask TEQZO"), modeNote), close),
     log, sugg, form);
   const open = h("button", { class: "fab", type: "button", "aria-expanded": "false", "aria-controls": "chat" }, h("span", { "aria-hidden": "true" }, "✦"), " Ask TEQZO");
   document.body.append(open, panel);
 
   function say(who, ...kids) { const m = h("div", { class: `msg ${who}` }, ...kids); log.append(m); log.scrollTop = log.scrollHeight; return m; }
-  function ask(text) {
-    const t = String(text || "").trim();
-    if (!t || !DATA) return;
-    say("me", t);
-    input.value = "";
-    const r = answer(t, DATA.devices, DATA.brands);
+  function renderReply(r, devices) {
     const body = [h("p", null, r.text)];
-    if (r.devices.length) body.push(h("ul", { class: "mini" }, r.devices.map((d) => h("li", null,
+    if (devices.length) body.push(h("ul", { class: "mini" }, devices.map((d) => h("li", null,
       h("span", { class: "mini-art" }, phoneArt(d, "back")), h("a", { href: link(d), onclick: () => hide() }, fullName(d)), h("span", { class: "muted" }, priceText(d) || "")))));
     if (r.action && r.action.type === "compare") body.push(h("button", { class: "btn", type: "button", onclick: () => { compareIds = r.action.ids.slice(0, MAX_COMPARE); store.set("teqzo.compare", compareIds); updateBadges(); hide(); location.hash = "#/compare"; } }, "Open comparison"));
     if (r.action && r.action.type === "browse") body.push(h("button", { class: "btn", type: "button", onclick: () => { browseState.text = r.action.text; browseState.shown = PAGE; hide(); if (location.hash && location.hash !== "#/") location.hash = "#/"; else renderBrowse(); } }, "See all results in Phones"));
-    say("bot", ...body);
+    return body;
+  }
+  function ruleBased(t) { const r = answer(t, DATA.devices, DATA.brands); return renderReply(r, r.devices); }
+  async function ask(text) {
+    const t = String(text || "").trim();
+    if (!t || !DATA || busy) return;
+    say("me", t);
+    input.value = "";
+    if (llmOff) { say("bot", ...ruleBased(t)); return; }
+    busy = true;
+    const wait = say("bot", h("p", { class: "muted" }, "Thinking…"));
+    try {
+      history.push({ role: "user", content: t });
+      const r = await askLlm(history.slice(-10));
+      history.push({ role: "assistant", content: r.text });
+      modeNote.textContent = "AI assistant. It looks phones up in this site's data and says when a value is not listed.";
+      wait.replaceChildren(...renderReply({ text: r.text }, (r.phones || []).map((p) => DATA.byId.get(p.id)).filter(Boolean)));
+    } catch {
+      history.pop();
+      wait.replaceChildren(...ruleBased(t));
+    } finally { busy = false; log.scrollTop = log.scrollHeight; }
   }
   function show() {
     panel.hidden = false; open.setAttribute("aria-expanded", "true"); open.hidden = true;
