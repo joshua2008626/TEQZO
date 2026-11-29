@@ -113,21 +113,29 @@ export async function converse(data, history, key, call = callClaude) {
 }
 
 // ---- Free option: Google Gemini (free key from Google AI Studio). Same tools, same safety rules.
-const GEMINI_MODEL = process.env.GEMINI_MODEL || "gemini-2.5-flash";
+// Model names change over time, so we try GEMINI_MODEL first, then a few Flash models, and remember the one that works.
+const GEMINI_MODELS = [...new Set([process.env.GEMINI_MODEL, "gemini-3.1-flash-lite", "gemini-3.5-flash-lite", "gemini-3.6-flash", "gemini-3.8-flash", "gemini-2.5-flash-lite", "gemini-2.5-flash"].filter(Boolean))];
+let goodModel = null;
 
 async function callGemini(contents, key) {
-  const r = await fetch(`https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(GEMINI_MODEL)}:generateContent`, {
-    method: "POST",
-    headers: { "content-type": "application/json", "x-goog-api-key": key },
-    body: JSON.stringify({
-      systemInstruction: { parts: [{ text: SYSTEM }] },
-      contents,
-      tools: [{ functionDeclarations: TOOLS.map((t) => ({ name: t.name, description: t.description, parameters: t.input_schema })) }],
-      generationConfig: { maxOutputTokens: 800 },
-    }),
+  const body = JSON.stringify({
+    systemInstruction: { parts: [{ text: SYSTEM }] },
+    contents,
+    tools: [{ functionDeclarations: TOOLS.map((t) => ({ name: t.name, description: t.description, parameters: t.input_schema })) }],
+    generationConfig: { maxOutputTokens: 800 },
   });
-  if (!r.ok) throw new Error("gemini " + r.status + " " + (await r.text()).slice(0, 300));
-  return r.json();
+  const order = goodModel ? [goodModel] : GEMINI_MODELS;
+  let last = "";
+  for (const model of order) {
+    const r = await fetch(`https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(model)}:generateContent`, {
+      method: "POST", headers: { "content-type": "application/json", "x-goog-api-key": key }, body });
+    if (r.ok) { goodModel = model; return r.json(); }
+    last = `${model}: gemini ${r.status} ${(await r.text()).replace(/\s+/g, " ").slice(0, 200)}`;
+    console.error("gemini model failed:", last);
+    if (![404, 403, 429].includes(r.status)) break; // other errors (400 bad key/request) won't be fixed by another model
+    if (goodModel) goodModel = null; // the remembered model stopped working: search again next time
+  }
+  throw new Error(last);
 }
 
 export async function converseGemini(data, history, key, call = callGemini) {
